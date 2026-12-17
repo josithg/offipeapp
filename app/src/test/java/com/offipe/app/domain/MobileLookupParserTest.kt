@@ -60,4 +60,20 @@ class MobileLookupParserTest : FunSpec({
         MobileLookupParser.sanitizeName("A".repeat(45)).length shouldBe 40
         MobileLookupParser.titleCaseName("PREMAVATIDEVI") shouldBe "Premavatidevi"
     }
+
+    test("send action dials, enters the mobile, then the amount") {
+        val send = Actions.SendMobile
+        send.code shouldBe "*99*1*1#"
+        send.steps.map { it.reply }.take(5) shouldBe
+            listOf("{mobile}", "{amount}", "{note}", "{pin}", "1")
+        send.steps[1].match.containsMatchIn(linkedDialog) shouldBe true
+        send.steps[1].match.containsMatchIn(mobilePrompt) shouldBe false
+    }
+
+    test("send action fails on unlinked numbers but not on normal prompts") {
+        val failures = Actions.SendMobile.failurePatterns
+        failures.any { it.containsMatchIn(notLinkedDialog) } shouldBe true
+        failures.any { it.containsMatchIn(mobilePrompt) } shouldBe false
+        failures.any { it.containsMatchIn(linkedDialog) } shouldBe false
+    }
 })
