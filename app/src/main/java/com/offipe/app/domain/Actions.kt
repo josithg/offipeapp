@@ -184,4 +184,24 @@ object Actions {
         timeoutMs = 20_000L,
         cancelWithCancelButton = true
     )
+
+    /**
+     * Send money to a mobile number via *99*1*1#.
+     * Mobile → Amount → Remark → PIN → Confirm → Success.
+     * Pass `{mobile}` through MobileLookupParser.normalizeMobile first.
+     */
+    val SendMobile = Action(
+        code = LookupMobile.code,
+        steps = listOf(
+            LookupMobile.steps[0],
+            ActionStep(
+                // Only send the amount once the carrier has named the payee.
+                match = MobileLookupParser.LINKED,
+                reply = "{amount}",
+                label = "Sending amount"
+            )
+        ) + SendUpi.steps.drop(2), // remark, PIN, confirm, success
+        failurePatterns = COMMON_FAILURES + MobileLookupParser.NOT_LINKED,
+        timeoutMs = 25_000L
+    )
 }
