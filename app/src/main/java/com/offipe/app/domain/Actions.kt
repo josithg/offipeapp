@@ -85,6 +85,69 @@ object Actions {
         Regex("please\\s+enter\\s+the\\s+correct\\s+no", RegexOption.IGNORE_CASE),
         Regex("bank\\s+not\\s+found|no\\s+bank\\s+(linked|found)", RegexOption.IGNORE_CASE)
     )
+/**
+ * Send money to a mobile number via *99*1*1#.
+ *
+ * Flow on *99#: Mobile number → linked-name + "enter amount" (same frame) →
+ * amount → remark → UPI PIN → confirm → success.
+ *
+ * Note the amount step matches the SAME frame as LINKED's "paying X, enter
+ * amount" — the runner walks steps in order, so after the mobile step fires,
+ * currentStepIndex points at the amount step, which matches "enter amount"
+ * in that frame. The linked-name frame is consumed by the amount step, not
+ * a separate recipient-confirm step. This is intentional and matches how
+ * *99*1*1# actually behaves (no explicit "confirm recipient?" prompt).
+ *
+ * 25-second hard timeout, same as SendUpi.
+ */
+    val SendMobile = Action(
+        code = "*99*1*1#",
+        steps = listOf(
+            ActionStep(
+                match = MobileLookupParser.MOBILE_PROMPT,   // "enter mobile no"
+                reply = "{mobile}",
+                label = "Sending mobile number"
+            ),
+            ActionStep(
+                // Fires on "paying <NAME>, enter amount". Matches the amount
+                // prompt; the linked-name echo is carried in the same frame.
+                match = Regex("\\bamount\\b", RegexOption.IGNORE_CASE),
+                reply = "{amount}",
+                label = "Sending amount"
+            ),
+            ActionStep(
+                match = Regex("\\b(remark|comment|note)\\b", RegexOption.IGNORE_CASE),
+                reply = "{note}",
+                label = "Adding note"
+            ),
+            ActionStep(
+                match = Regex("\\bupi\\s*pin\\b|\\b(enter|6\\s*digit).*pin\\b", RegexOption.IGNORE_CASE),
+                reply = "{pin}",
+                label = "Entering UPI PIN"
+            ),
+            ActionStep(
+                match = Regex("\\b(confirm|press\\s*1|are you sure)\\b", RegexOption.IGNORE_CASE),
+                reply = "1",
+                label = "Confirming"
+            ),
+            ActionStep(
+                match = Regex(
+                    "successful|payment\\s+(?:sent|completed|done)|thank\\s*you\\s*for\\s*using|reference\\s+(?:no|number|id)\\s*[:\\-]",
+                    RegexOption.IGNORE_CASE
+                ),
+                done = true,
+                label = "Payment complete"
+            )
+        ),
+        failurePatterns = COMMON_FAILURES + listOf(
+            // Reuses the lookup parser's NOT_LINKED — the same carrier wording
+            // ("entered upi id is invalid" / "enter correct upi id") shows up
+            // when the mobile number isn't linked to a UPI account, and we want
+            // to bail out with the carrier text rather than fall through.
+            MobileLookupParser.NOT_LINKED
+        ),
+        timeoutMs = 25_000L
+    )
 
     /**
      * Send money via UPI using *99*1*3#.
@@ -183,25 +246,5 @@ object Actions {
         failurePatterns = listOf(MobileLookupParser.NOT_LINKED),
         timeoutMs = 20_000L,
         cancelWithCancelButton = true
-    )
-
-    /**
-     * Send money to a mobile number via *99*1*1#.
-     * Mobile → Amount → Remark → PIN → Confirm → Success.
-     * Pass `{mobile}` through MobileLookupParser.normalizeMobile first.
-     */
-    val SendMobile = Action(
-        code = LookupMobile.code,
-        steps = listOf(
-            LookupMobile.steps[0],
-            ActionStep(
-                // Only send the amount once the carrier has named the payee.
-                match = MobileLookupParser.LINKED,
-                reply = "{amount}",
-                label = "Sending amount"
-            )
-        ) + SendUpi.steps.drop(2), // remark, PIN, confirm, success
-        failurePatterns = COMMON_FAILURES + MobileLookupParser.NOT_LINKED,
-        timeoutMs = 25_000L
     )
 }
