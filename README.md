@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/codertakshiv/offipeapp">Repository</a> ·
+  <a href="https://github.com/codertakshiv/offipeapp">Upstream Repository</a> ·
 </p>
 
 ## 📡 What is Offipe?
