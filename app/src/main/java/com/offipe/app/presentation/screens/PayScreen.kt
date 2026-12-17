@@ -206,7 +206,12 @@ fun PayScreen(
                 statement = "₹${ui.amount.ifBlank { "0" }}",
                 hint = buildString {
                     append("→ ")
-                    append(ui.payeeName.ifBlank { ui.vpa }.ifBlank { "RECIPIENT" })
+                    val linked = ui.lookupState as? MobileLookupState.Linked
+                    if (ui.payMode == PayMode.MOBILE && linked != null) {
+                        append("${MobileLookupParser.titleCaseName(linked.name)} (${ui.mobile})")
+                    } else {
+                        append(ui.payeeName.ifBlank { ui.vpa }.ifBlank { "RECIPIENT" })
+                    }
                     append("  ·  ")
                     append("$pinLength DIGITS")
                 },
@@ -264,6 +269,10 @@ private fun PayForm(
 
     val vpaLooksValid = ui.vpa.contains('@') && ui.vpa.substringAfter('@').isNotEmpty()
     val amountLooksValid = ui.amount.toDoubleOrNull()?.let { it > 0.0 } == true
+    val isMobile = ui.payMode == PayMode.MOBILE
+    val mobileReady = ui.lookupState is MobileLookupState.Linked &&
+        mode != OperationMode.MANUAL
+    val canEnterAmount = !isMobile || mobileReady
 
     // MANUAL mode falls straight through to the ViewModel (clipboard +
     // dialer). Otherwise: validate first; if clean, open the PIN gate.
@@ -272,7 +281,8 @@ private fun PayForm(
             onPay()
             return@handler
         }
-        if (!vpaLooksValid || !amountLooksValid) {
+        val recipientLooksValid = if (isMobile) mobileReady else vpaLooksValid
+        if (!recipientLooksValid || !amountLooksValid) {
             onPay() // surfaces field-level errors through the ViewModel
             return@handler
         }
@@ -383,75 +393,7 @@ private fun PayForm(
                     }
                 )
 
-                Spacer(Modifier.height(18.dp))
-
-                // ── Amount readout ──
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "₹",
-                        style = OffipeType.AmountHero.copy(
-                            color = OffipeColors.TextSecondary
-                        )
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = ui.amount.ifBlank { "0" },
-                        style = OffipeType.AmountHero.copy(
-                            color = if (ui.amount.isBlank()) OffipeColors.TextMuted
-                            else OffipeColors.TextPrimary
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (ui.amount.isNotEmpty()) {
-                        IconKey(
-                            icon = Icons.Filled.Close,
-                            contentDescription = "Clear amount",
-                            onClick = { onAmount("") },
-                            size = 36.dp,
-                            tint = OffipeColors.TextMuted
-                        )
-                    }
-                }
-                if (ui.errors[FormField.AMOUNT] != null) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = ui.errors[FormField.AMOUNT] ?: "",
-                        style = OffipeType.BodySmall,
-                        color = OffipeColors.Danger
-                    )
-                } else {
-                    Spacer(Modifier.height(4.dp))
-                    Tag("Range ₹1 — ₹5,000")
-                }
-
-                Spacer(Modifier.height(18.dp))
-
-                // ── Note ──
-                InlineField(
-                    value = ui.note,
-                    onValueChange = onNote,
-                    label = "Note (optional)",
-                    placeholder = "For coffee",
-                    error = ui.errors[FormField.NOTE],
-                    onFocusChange = { lineFieldFocused = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    trailing = {
-                        if (ui.note.isNotEmpty()) {
-                            IconKey(
-                                icon = Icons.Filled.Close,
-                                contentDescription = "Clear note",
-                                onClick = { onNote("") },
-                                size = 38.dp,
-                                tint = OffipeColors.TextMuted
-                            )
-                        }
-                    }
-                )
-
-                Spacer(Modifier.height(16.dp))
+                AmountAndNote(ui, onAmount, onNote) { lineFieldFocused = it }
             } else {
                 InlineField(
                     value = ui.mobile,
@@ -475,10 +417,16 @@ private fun PayForm(
                     )
                     Spacer(Modifier.height(12.dp))
                 }
-                if (MobileLookupParser.isValidMobile(ui.mobile)) {
+                if (MobileLookupParser.isValidMobile(ui.mobile) &&
+                    ui.lookupState !is MobileLookupState.Linked
+                ) {
                     PrimaryActionBar(
                         text = stringResource(R.string.mobile_fetch_name),
-                        onClick = onFetchName,
+                        onClick = {
+                            focusManager.clearFocus()
+                            lineFieldFocused = false
+                            onFetchName()
+                        },
                         enabled = mode != OperationMode.MANUAL &&
                             permissions.phoneBundle && permissions.accessibility &&
                             ui.lookupState !is MobileLookupState.Looking,
@@ -499,12 +447,15 @@ private fun PayForm(
                             )
                         }
                     }
+                    if (mobileReady) {
+                        AmountAndNote(ui, onAmount, onNote) { lineFieldFocused = it }
+                    }
                 }
             }
         }
 
         // ── Numeric pad — the amount machine ──
-        if (ui.payMode == PayMode.UPI_ID && !lineFieldFocused) {
+        if (canEnterAmount && !lineFieldFocused) {
             NumericPad(
                 onDigit = { d ->
                     val candidate = ui.amount + d
@@ -523,19 +474,97 @@ private fun PayForm(
         // ── Docked pill ──
         Box(Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
             PrimaryActionBar(
-                text = if (ui.payMode == PayMode.MOBILE) {
-                    stringResource(R.string.mobile_pay_coming_soon)
-                } else when {
+                text = when {
+                    isMobile && mode == OperationMode.MANUAL -> "Needs Auto or Advanced mode"
+                    isMobile && !mobileReady -> "Fetch name to pay"
                     mode == OperationMode.MANUAL -> "Open Dialer"
                     ui.amount.isNotBlank() -> "Pay ₹${ui.amount}"
                     else -> "Next"
                 },
-                onClick = if (ui.payMode == PayMode.MOBILE) ({}) else onBarClick,
-                enabled = ui.payMode == PayMode.UPI_ID && permissions.readyForDialerPay,
+                onClick = onBarClick,
+                enabled = canEnterAmount && permissions.readyForDialerPay,
                 modifier = Modifier.fillMaxWidth()
             )
         }
     }
+}
+
+@Composable
+private fun AmountAndNote(
+    ui: PayUiState,
+    onAmount: (String) -> Unit,
+    onNote: (String) -> Unit,
+    onFocusChange: (Boolean) -> Unit
+) {
+    Spacer(Modifier.height(18.dp))
+
+    // ── Amount readout ──
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "₹",
+            style = OffipeType.AmountHero.copy(
+                color = OffipeColors.TextSecondary
+            )
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = ui.amount.ifBlank { "0" },
+            style = OffipeType.AmountHero.copy(
+                color = if (ui.amount.isBlank()) OffipeColors.TextMuted
+                else OffipeColors.TextPrimary
+            ),
+            modifier = Modifier.weight(1f)
+        )
+        if (ui.amount.isNotEmpty()) {
+            IconKey(
+                icon = Icons.Filled.Close,
+                contentDescription = "Clear amount",
+                onClick = { onAmount("") },
+                size = 36.dp,
+                tint = OffipeColors.TextMuted
+            )
+        }
+    }
+    if (ui.errors[FormField.AMOUNT] != null) {
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = ui.errors[FormField.AMOUNT] ?: "",
+            style = OffipeType.BodySmall,
+            color = OffipeColors.Danger
+        )
+    } else {
+        Spacer(Modifier.height(4.dp))
+        Tag("Range ₹1 — ₹5,000")
+    }
+
+    Spacer(Modifier.height(18.dp))
+
+    // ── Note ──
+    InlineField(
+        value = ui.note,
+        onValueChange = onNote,
+        label = "Note (optional)",
+        placeholder = "For coffee",
+        error = ui.errors[FormField.NOTE],
+        onFocusChange = onFocusChange,
+        modifier = Modifier.fillMaxWidth(),
+        trailing = {
+            if (ui.note.isNotEmpty()) {
+                IconKey(
+                    icon = Icons.Filled.Close,
+                    contentDescription = "Clear note",
+                    onClick = { onNote("") },
+                    size = 38.dp,
+                    tint = OffipeColors.TextMuted
+                )
+            }
+        }
+    )
+
+    Spacer(Modifier.height(16.dp))
 }
 
 // ─── Permission notices ────────────────────────────────────────────────────────
