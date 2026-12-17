@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.offipe.app.R
 import com.offipe.app.data.HistoryRepository
 import com.offipe.app.data.PreferencesRepository
+import com.offipe.app.domain.Action
 import com.offipe.app.domain.ActionEvent
 import com.offipe.app.domain.ActionRun
 import com.offipe.app.domain.ActionRunner
@@ -129,7 +130,11 @@ class PayViewModel(
         val mobile = MobileLookupParser.normalizeMobile(raw).filter(Char::isDigit)
         if (_uiState.value.lookupState is MobileLookupState.Looking) cancelSession()
         _uiState.update { current ->
-            current.copy(mobile = mobile, lookupState = MobileLookupState.Idle)
+            current.copy(
+                mobile = mobile,
+                pin = "",
+                lookupState = MobileLookupState.Idle
+            )
         }
     }
 
@@ -238,8 +243,14 @@ class PayViewModel(
         note: String?
     ) {
         _uiState.update { current ->
+            // Mobile payments are saved with the number in the vpa column.
+            val isMobile = MobileLookupParser.isValidMobile(vpa)
             current.copy(
-                vpa = vpa,
+                payMode = if (isMobile) PayMode.MOBILE else PayMode.UPI_ID,
+                vpa = if (isMobile) "" else vpa,
+                mobile = if (isMobile) vpa else "",
+                lookupState = MobileLookupState.Idle,
+                payeeName = "",
                 amount = amount,
                 note = note ?: "",
                 pin = "",
@@ -255,6 +266,7 @@ class PayViewModel(
         val upiData: UpiData = UpiParser.parse(raw) ?: return
         _uiState.update { current ->
             current.copy(
+                payMode = PayMode.UPI_ID,
                 vpa = upiData.vpa,
                 payeeName = upiData.payeeName ?: current.payeeName,
                 amount = upiData.amount ?: current.amount,
@@ -315,6 +327,10 @@ class PayViewModel(
 
         val state = _uiState.value
         val mode = operationMode.value
+        val isMobile = state.payMode == PayMode.MOBILE
+        // A mobile payment needs a fetched name and an automated mode.
+        val linked = state.lookupState as? MobileLookupState.Linked
+        if (isMobile && (linked == null || mode == OperationMode.MANUAL)) return
 
         // For non-manual modes the accessibility service must be alive.
         if (mode != OperationMode.MANUAL && !actionRunner.isServiceEnabled()) {
@@ -328,8 +344,10 @@ class PayViewModel(
         // Validate VPA and amount up front for every mode (manual still
         // needs a valid VPA — that's what we copy to the clipboard).
         val errors = mutableMapOf<FormField, String>()
-        InputValidator.validateVpa(state.vpa).also {
-            if (!it.isValid) errors[FormField.VPA] = it.errorMessage!!
+        if (!isMobile) {
+            InputValidator.validateVpa(state.vpa).also {
+                if (!it.isValid) errors[FormField.VPA] = it.errorMessage!!
+            }
         }
         InputValidator.validateAmount(state.amount).also {
             if (!it.isValid) errors[FormField.AMOUNT] = it.errorMessage!!
@@ -380,21 +398,35 @@ class PayViewModel(
             return
         }
 
-        runPayment(cleanedVpa, cleanedAmount, cleanedNote, state.pin)
+        runPayment(
+            action = if (isMobile) Actions.SendMobile else Actions.SendUpi,
+            recipient = if (isMobile) state.mobile else cleanedVpa,
+            payeeName = if (isMobile) linked?.name else state.payeeName.ifBlank { null },
+            amount = cleanedAmount,
+            note = cleanedNote,
+            pin = state.pin
+        )
     }
 
     /**
      * Validates inputs and starts the USSD payment session if valid.
      * Routes through ADVANCED or AUTO based on the user's preference.
      */
-    private fun runPayment(vpa: String, amount: String, note: String, pin: String) {
+    private fun runPayment(
+        action: Action,
+        recipient: String,
+        payeeName: String?,
+        amount: String,
+        note: String,
+        pin: String
+    ) {
         val mode = operationMode.value
 
         _uiState.update { it.copy(errors = emptyMap(), isSessionActive = true) }
         _sessionState.value = SessionState.Running(
             label = "Starting payment",
             stepIndex = 0,
-            total = Actions.SendUpi.steps.size
+            total = action.steps.size
         )
 
         // Show the appropriate overlay based on mode.
@@ -402,14 +434,14 @@ class PayViewModel(
             OperationMode.AUTO -> {
                 overlayController?.show(
                     title = "Paying ₹$amount",
-                    subtitle = "to $vpa",
+                    subtitle = "to ${payeeName ?: recipient}",
                     stepLabel = "STARTING"
                 )
             }
             OperationMode.ADVANCED -> {
                 overlayController?.showMinimal(
                     progress = 0,
-                    total = Actions.SendUpi.steps.size,
+                    total = action.steps.size,
                     label = "PAYING"
                 )
             }
@@ -420,13 +452,14 @@ class PayViewModel(
         overlayController?.onCancel = { cancelSession() }
 
         val vars = mapOf(
-            "vpa" to vpa,
+            "vpa" to recipient,
+            "mobile" to recipient,
             "amount" to amount,
             "note" to note.ifBlank { "Payment" },
             "pin" to pin
         )
 
-        val run = actionRunner.runAction(Actions.SendUpi, vars, viewModelScope)
+        val run = actionRunner.runAction(action, vars, viewModelScope)
         activeRun = run
 
         sessionJob = viewModelScope.launch {
@@ -451,7 +484,7 @@ class PayViewModel(
                             when (mode) {
                                 OperationMode.AUTO -> overlayController?.update(
                                     title = "Paying ₹$amount",
-                                    subtitle = "to $vpa",
+                                    subtitle = "to ${payeeName ?: recipient}",
                                     stepLabel = (event.label ?: "Processing").uppercase()
                                 )
                                 OperationMode.ADVANCED -> overlayController?.updateMinimal(
@@ -468,8 +501,8 @@ class PayViewModel(
                             onSessionEnded()
                             launch {
                                 historyRepo.recordTransaction(
-                                    vpa = vpa,
-                                    payeeName = _uiState.value.payeeName.ifBlank { null },
+                                    vpa = recipient,
+                                    payeeName = payeeName,
                                     amount = amount,
                                     note = note.ifBlank { null },
                                     carrierReply = event.resultText
