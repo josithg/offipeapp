@@ -13,7 +13,6 @@
 
 <p align="center">
   <a href="https://github.com/codertakshiv/offipeapp">Repository</a> ·
-  <a href="https://github.com/codertakshiv/offipeapp/releases">Releases</a>
 </p>
 
 ## 📡 What is Offipe?
